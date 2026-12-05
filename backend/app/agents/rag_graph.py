@@ -1,22 +1,38 @@
 from typing import Any, Callable, Dict, List, TypedDict
 
 from langgraph.graph import StateGraph, START, END
-from app.rag.rag_chain import ask_rag
+
+from app.rag.rag_chain import ask_rag, retrieve_planned_documents
+from app.agents.query_planner import plan_query
 
 
-class RAGState(TypedDict, total=False):
-    question: str
-    session_id: str
-    query_type: str
-    answer: str
-    sources: List[Dict[str, Any]]
-
+MAX_RETRIES = 1
 
 GREETINGS = {
     "hi", "hello", "hey", "good morning",
     "good afternoon", "good evening",
-    "thanks", "thank you"
+    "thanks", "thank you",
 }
+
+STOP_WORDS = {
+    "a", "an", "the", "is", "are", "was", "were",
+    "what", "why", "when", "where", "who", "how",
+    "explain", "describe", "tell", "me", "about",
+    "for", "to", "of", "in", "on", "and", "or",
+    "with", "does", "do", "can", "could", "would",
+}
+
+
+class RAGState(TypedDict, total=False):
+    question: str
+    original_question: str
+    session_id: str
+    query_type: str
+    documents: List[Any]
+    answer: str
+    sources: List[Dict[str, Any]]
+    retry_count: int
+    is_relevant: bool
 
 
 def validate_input(state: RAGState) -> RAGState:
@@ -30,15 +46,17 @@ def validate_input(state: RAGState) -> RAGState:
     if not isinstance(session_id, str) or not session_id.strip():
         session_id = "default"
 
+    question = question.strip()
+
     return {
-        "question": question.strip(),
+        "question": question,
+        "original_question": question,
         "session_id": session_id.strip(),
+        "retry_count": 0,
     }
 
 
 def classify_query(state: RAGState) -> RAGState:
-    """Classify simple greetings separately from knowledge questions."""
-
     normalized = state["question"].strip().lower().rstrip("!. ")
 
     if normalized in GREETINGS:
@@ -61,13 +79,117 @@ def respond_directly(state: RAGState) -> RAGState:
     }
 
 
-def build_rag_graph(rag_function: Callable = ask_rag):
-    """Build a graph with query classification and conditional routing."""
+def grade_documents(
+    question: str,
+    documents: List[Any],
+) -> List[Any]:
+    """Filter documents using a lightweight keyword relevance score."""
 
-    def execute_rag(state: RAGState) -> RAGState:
+    question_words = {
+        word.lower().strip(".,!?;:()[]{}\"'")
+        for word in question.split()
+        if word.lower().strip(".,!?;:()[]{}\"'") not in STOP_WORDS
+    }
+
+    if not question_words:
+        return documents
+
+    relevant_documents = []
+
+    for document in documents:
+        metadata = getattr(document, "metadata", {}) or {}
+        relevance_score = metadata.get("relevance_score")
+
+        if relevance_score is not None:
+            try:
+                if float(relevance_score) >= 0.35:
+                    relevant_documents.append(document)
+                    continue
+            except (TypeError, ValueError):
+                pass
+
+        content = getattr(document, "page_content", "")
+        content_words = {
+            word.lower().strip(".,!?;:()[]{}\"'")
+            for word in content.split()
+        }
+
+        overlap = question_words.intersection(content_words)
+        score = len(overlap) / len(question_words)
+
+        if score >= 0.20:
+            relevant_documents.append(document)
+
+    return relevant_documents
+
+
+def rewrite_question(question: str) -> str:
+    """Generate an alternative retrieval query with a safe fallback."""
+
+    try:
+        planned_queries = plan_query(question)
+
+        if isinstance(planned_queries, list) and len(planned_queries) > 1:
+            alternative = planned_queries[1]
+
+            if isinstance(alternative, str) and alternative.strip():
+                return alternative.strip()
+
+    except Exception:
+        pass
+
+    return f"{question.strip()} key concepts"
+
+
+def route_after_grading(state: RAGState) -> str:
+    if state.get("is_relevant", False):
+        return "generate"
+
+    if state.get("retry_count", 0) < MAX_RETRIES:
+        return "rewrite"
+
+    return "generate"
+
+
+def build_rag_graph(
+    rag_function: Callable = ask_rag,
+    retrieve_function: Callable = retrieve_planned_documents,
+    grader_function: Callable = grade_documents,
+    rewrite_function: Callable = rewrite_question,
+):
+    """Build the LangGraph agentic retrieval workflow."""
+
+    def retrieve_node(state: RAGState) -> RAGState:
+        documents = retrieve_function(state["question"])
+        return {"documents": documents or []}
+
+    def grade_node(state: RAGState) -> RAGState:
+        relevant_documents = grader_function(
+            state["question"],
+            state.get("documents", []),
+        )
+
+        return {
+            "documents": relevant_documents,
+            "is_relevant": bool(relevant_documents),
+        }
+
+    def rewrite_node(state: RAGState) -> RAGState:
+        rewritten_question = rewrite_function(state["question"])
+
+        if not isinstance(rewritten_question, str) or not rewritten_question.strip():
+            rewritten_question = f"{state['question']} key concepts"
+
+        return {
+            "question": rewritten_question.strip(),
+            "retry_count": state.get("retry_count", 0) + 1,
+        }
+
+    def generate_node(state: RAGState) -> RAGState:
         result = rag_function(
-            question=state["question"],
+            question=state["original_question"],
             session_id=state["session_id"],
+            retrieved_documents=state.get("documents", []),
         )
 
         return {
@@ -79,8 +201,11 @@ def build_rag_graph(rag_function: Callable = ask_rag):
 
     workflow.add_node("validate_input", validate_input)
     workflow.add_node("classify_query", classify_query)
-    workflow.add_node("execute_rag", execute_rag)
     workflow.add_node("respond_directly", respond_directly)
+    workflow.add_node("retrieve", retrieve_node)
+    workflow.add_node("grade", grade_node)
+    workflow.add_node("rewrite", rewrite_node)
+    workflow.add_node("generate", generate_node)
 
     workflow.add_edge(START, "validate_input")
     workflow.add_edge("validate_input", "classify_query")
@@ -89,13 +214,25 @@ def build_rag_graph(rag_function: Callable = ask_rag):
         "classify_query",
         route_query,
         {
-            "rag": "execute_rag",
             "conversation": "respond_directly",
+            "rag": "retrieve",
         },
     )
 
-    workflow.add_edge("execute_rag", END)
     workflow.add_edge("respond_directly", END)
+    workflow.add_edge("retrieve", "grade")
+
+    workflow.add_conditional_edges(
+        "grade",
+        route_after_grading,
+        {
+            "generate": "generate",
+            "rewrite": "rewrite",
+        },
+    )
+
+    workflow.add_edge("rewrite", "retrieve")
+    workflow.add_edge("generate", END)
 
     return workflow.compile()
 
