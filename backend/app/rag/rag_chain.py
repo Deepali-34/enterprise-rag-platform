@@ -2,6 +2,7 @@ from app.utils.logger import logger
 from typing import List, Dict, Any
 
 from app.retriever.retriever import search_documents
+from app.agents.query_planner import plan_query
 from app.llm.gemini_llm import llm
 from app.memory.conversation_memory import session_memory_manager
 
@@ -44,6 +45,29 @@ Content:
 
     return "\n".join(context_parts).strip()
 
+
+
+
+def retrieve_planned_documents(question: str):
+    """Retrieve and deduplicate documents using planned queries."""
+    queries = plan_query(question)
+    documents = []
+    seen = set()
+
+    for query in queries:
+        for doc in search_documents(query):
+            metadata = doc.metadata or {}
+            key = (
+                metadata.get("source", ""),
+                metadata.get("page", 0),
+                doc.page_content
+            )
+
+            if key not in seen:
+                seen.add(key)
+                documents.append(doc)
+
+    return documents
 
 def create_prompt(
     context: str,
@@ -187,7 +211,7 @@ def ask_rag(
     # Advanced document retrieval
     # ---------------------------------------------------------
 
-    documents = search_documents(question)
+    documents = retrieve_planned_documents(question)
 
     # ---------------------------------------------------------
     # No relevant documents
@@ -295,7 +319,7 @@ def stream_rag(
     memory = session_memory_manager.get_memory(session_id)
 
     # Retrieve relevant documents
-    documents = search_documents(question)
+    documents = retrieve_planned_documents(question)
 
     # Handle missing documents
     if not documents:
