@@ -86,6 +86,7 @@ Answer + Source References
 | POST | `/upload` | Upload and index a PDF |
 | POST | `/ask` | Generate an answer with sources |
 | POST | `/ask/stream` | Stream a generated answer |
+| POST | `/ask/sql` | Answer analytics questions using read-only SQLite tools |
 | GET | `/documents` | List indexed documents |
 | DELETE | `/documents/{filename}` | Delete a document and its indexed chunks |
 
@@ -186,8 +187,15 @@ See `docs/API_DOCUMENTATION.md` for endpoint details.
 ## Future Enhancements
 
 - LangGraph-based Agentic RAG
+- Gemini function-calling SQL agent with read-only SQLite tools
+- Structured Pydantic responses for SQL analytics
 - Authentication and authorization
 - CI/CD automation
 - Cloud deployment
 - Monitoring and observability
 - React or Streamlit frontend
+
+
+## Read-only SQL Agent (Day 5)
+
+See [Day 5 SQL Agent documentation](docs/DAY_5_SQL_AGENT.md). Configure `RAG_SQLITE_DB_PATH` to an existing SQLite database before calling `POST /ask/sql`. The endpoint uses Gemini function calling and returns a validated structured response.

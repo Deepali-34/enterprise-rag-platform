@@ -6,6 +6,8 @@ from pydantic import BaseModel
 from app.api.upload import router as upload_router
 from app.rag.rag_chain import ask_rag, stream_rag
 from app.models.response_models import QuestionResponse
+from app.models.agent_models import SQLAgentResponse
+from app.agents.sql_agent import ask_sql_agent
 from app.utils.logger import logger
 from app.uploader.upload_service import upload_pdf
 
@@ -147,3 +149,28 @@ def upload_document(file: UploadFile = File(...)):
             status_code=500,
             detail="Document upload failed."
         )
+
+
+@app.post("/ask/sql", response_model=SQLAgentResponse)
+def ask_sql_question(request: QuestionRequest):
+    """Answer a database analytics question using read-only SQL tools."""
+    try:
+        return ask_sql_agent(request.question)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Exception as error:
+        logger.error("SQL agent request failed", exc_info=True)
+        if is_gemini_rate_limited(error):
+            raise HTTPException(
+                status_code=429,
+                detail="Gemini API quota exceeded. Please retry after your quota resets.",
+            ) from error
+        if is_gemini_unavailable(error):
+            raise HTTPException(
+                status_code=503,
+                detail="AI service is temporarily unavailable. Please try again later.",
+            ) from error
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to process the SQL analytics request.",
+        ) from error
