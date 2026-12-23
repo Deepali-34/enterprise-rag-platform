@@ -1,3 +1,4 @@
+
 from typing import Any, Callable, Dict, List, TypedDict
 
 from langgraph.graph import StateGraph, START, END
@@ -141,11 +142,14 @@ def rewrite_question(question: str) -> str:
     return f"{question.strip()} key concepts"
 
 
-def route_after_grading(state: RAGState) -> str:
+def route_after_grading(
+    state: RAGState,
+    max_retries: int = MAX_RETRIES,
+) -> str:
     if state.get("is_relevant", False):
         return "generate"
 
-    if state.get("retry_count", 0) < MAX_RETRIES:
+    if state.get("retry_count", 0) < max_retries:
         return "rewrite"
 
     return "generate"
@@ -156,8 +160,15 @@ def build_rag_graph(
     retrieve_function: Callable = retrieve_planned_documents,
     grader_function: Callable = grade_documents,
     rewrite_function: Callable = rewrite_question,
+    max_retries: int = MAX_RETRIES,
 ):
     """Build the LangGraph agentic retrieval workflow."""
+
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int):
+        raise TypeError("max_retries must be a non-negative integer.")
+
+    if max_retries < 0:
+        raise ValueError("max_retries cannot be negative.")
 
     def retrieve_node(state: RAGState) -> RAGState:
         documents = retrieve_function(state["question"])
@@ -197,6 +208,9 @@ def build_rag_graph(
             "sources": result["sources"],
         }
 
+    def route_with_retry_limit(state: RAGState) -> str:
+        return route_after_grading(state, max_retries)
+
     workflow = StateGraph(RAGState)
 
     workflow.add_node("validate_input", validate_input)
@@ -224,7 +238,7 @@ def build_rag_graph(
 
     workflow.add_conditional_edges(
         "grade",
-        route_after_grading,
+        route_with_retry_limit,
         {
             "generate": "generate",
             "rewrite": "rewrite",
