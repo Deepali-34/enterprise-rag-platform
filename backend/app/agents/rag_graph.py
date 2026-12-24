@@ -1,4 +1,5 @@
 
+import re
 from typing import Any, Callable, Dict, List, TypedDict
 
 from langgraph.graph import StateGraph, START, END
@@ -10,9 +11,14 @@ from app.agents.query_planner import plan_query
 MAX_RETRIES = 1
 
 GREETINGS = {
-    "hi", "hello", "hey", "good morning",
-    "good afternoon", "good evening",
-    "thanks", "thank you",
+    "hi",
+    "hello",
+    "hey",
+    "good morning",
+    "good afternoon",
+    "good evening",
+    "thanks",
+    "thank you",
 }
 
 STOP_WORDS = {
@@ -58,9 +64,28 @@ def validate_input(state: RAGState) -> RAGState:
 
 
 def classify_query(state: RAGState) -> RAGState:
-    normalized = state["question"].strip().lower().rstrip("!. ")
+    """
+    Recognize standalone greetings regardless of punctuation,
+    capitalization or repeated whitespace.
 
-    if normalized in GREETINGS:
+    Messages containing an actual question remain RAG queries.
+    """
+
+    question = state.get("question", "")
+
+    if not isinstance(question, str):
+        return {"query_type": "rag"}
+
+    # Remove punctuation and symbols, then normalize whitespace.
+    normalized = re.sub(r"[^\w\s]", " ", question.casefold())
+    normalized = " ".join(normalized.split())
+
+    normalized_greetings = {
+        re.sub(r"[^\w\s]", " ", greeting.casefold()).strip()
+        for greeting in GREETINGS
+    }
+
+    if normalized in normalized_greetings:
         return {"query_type": "conversation"}
 
     return {"query_type": "rag"}
@@ -110,6 +135,7 @@ def grade_documents(
                 pass
 
         content = getattr(document, "page_content", "")
+
         content_words = {
             word.lower().strip(".,!?;:()[]{}\"'")
             for word in content.split()
@@ -188,7 +214,10 @@ def build_rag_graph(
     def rewrite_node(state: RAGState) -> RAGState:
         rewritten_question = rewrite_function(state["question"])
 
-        if not isinstance(rewritten_question, str) or not rewritten_question.strip():
+        if (
+            not isinstance(rewritten_question, str)
+            or not rewritten_question.strip()
+        ):
             rewritten_question = f"{state['question']} key concepts"
 
         return {
