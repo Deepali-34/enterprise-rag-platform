@@ -108,3 +108,72 @@ def test_ask_rag_generates_answer(monkeypatch):
 def test_ask_rag_rejects_empty_question():
     with pytest.raises(ValueError, match="Question cannot be empty"):
         rag_chain.ask_rag("   ")
+
+
+def test_ask_rag_uses_graph_documents_without_retrieving_again(monkeypatch):
+    documents = [
+        make_doc(
+            "graph-result.pdf",
+            "LangGraph coordinates retrieval and answer generation.",
+            page=3
+        )
+    ]
+
+    def unexpected_retrieval(question):
+        raise AssertionError(
+            "Retrieval should not run when graph documents are provided."
+        )
+
+    monkeypatch.setattr(
+        rag_chain,
+        "retrieve_planned_documents",
+        unexpected_retrieval
+    )
+
+    fake_response = SimpleNamespace(
+        text="LangGraph coordinates retrieval and answer generation."
+    )
+
+    monkeypatch.setattr(
+        rag_chain,
+        "llm",
+        SimpleNamespace(invoke=lambda prompt: fake_response)
+    )
+
+    result = rag_chain.ask_rag(
+        question="Explain LangGraph",
+        session_id="graph-test",
+        retrieved_documents=documents
+    )
+
+    assert result["answer"] == (
+        "LangGraph coordinates retrieval and answer generation."
+    )
+    assert result["sources"] == [
+        {
+            "filename": "graph-result.pdf",
+            "page": 3
+        }
+    ]
+
+
+def test_ask_rag_does_not_retrieve_when_graph_passes_empty_list(monkeypatch):
+    def unexpected_retrieval(question):
+        raise AssertionError(
+            "Retrieval should not run for an explicitly empty graph result."
+        )
+
+    monkeypatch.setattr(
+        rag_chain,
+        "retrieve_planned_documents",
+        unexpected_retrieval
+    )
+
+    result = rag_chain.ask_rag(
+        question="Explain an unrelated topic",
+        session_id="graph-empty-test",
+        retrieved_documents=[]
+    )
+
+    assert result["answer"] == rag_chain.FALLBACK_MESSAGE
+    assert result["sources"] == []

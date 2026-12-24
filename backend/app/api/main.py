@@ -4,7 +4,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.api.upload import router as upload_router
-from app.rag.rag_chain import ask_rag, stream_rag
+from app.rag.rag_chain import stream_rag
+from app.agents.rag_graph import run_rag_graph
 from app.models.response_models import QuestionResponse
 from app.models.agent_models import SQLAgentResponse
 from app.agents.sql_agent import ask_sql_agent
@@ -70,7 +71,7 @@ def ask_question(request: QuestionRequest):
     )
 
     try:
-        result = ask_rag(
+        result = run_rag_graph(
             question=request.question,
             session_id=request.session_id
         )
@@ -82,6 +83,12 @@ def ask_question(request: QuestionRequest):
             answer=result["answer"],
             sources=result["sources"]
         )
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        ) from e
 
     except Exception as e:
         logger.error(

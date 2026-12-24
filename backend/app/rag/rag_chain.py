@@ -1,5 +1,5 @@
 from app.utils.logger import logger
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 from app.retriever.retriever import search_documents
 from app.agents.query_planner import plan_query
@@ -180,7 +180,8 @@ def extract_sources(documents) -> List[Dict[str, Any]]:
 
 def ask_rag(
     question: str,
-    session_id: str = "default"
+    session_id: str = "default",
+    retrieved_documents: Optional[List[Any]] = None,
 ):
     """
     Standard non-streaming RAG pipeline.
@@ -192,14 +193,15 @@ def ask_rag(
         }
     """
 
-    question = question.strip()
-    session_id = session_id.strip()
-
-    if not question:
+    if not isinstance(question, str) or not question.strip():
         raise ValueError("Question cannot be empty.")
 
-    if not session_id:
+    question = question.strip()
+
+    if not isinstance(session_id, str) or not session_id.strip():
         session_id = "default"
+    else:
+        session_id = session_id.strip()
 
     # ---------------------------------------------------------
     # Session memory
@@ -211,7 +213,10 @@ def ask_rag(
     # Advanced document retrieval
     # ---------------------------------------------------------
 
-    documents = retrieve_planned_documents(question)
+    if retrieved_documents is None:
+        documents = retrieve_planned_documents(question)
+    else:
+        documents = list(retrieved_documents)
 
     # ---------------------------------------------------------
     # No relevant documents
