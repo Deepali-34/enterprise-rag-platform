@@ -305,69 +305,90 @@ def stream_rag(
     session_id: str = "default"
 ):
     """
-    Streaming RAG pipeline.
+    Stream a RAG response with complete error handling.
 
-    Handles Gemini generation failures gracefully and saves
-    conversation memory only after successful generation.
+    Handles memory, retrieval, context, prompt and generation errors.
+    Detects Gemini rate limits (429) and service unavailability (503).
+    Saves conversation memory only after successful generation,
+    except for the normal no-document fallback.
     """
 
-    question = question.strip()
-    session_id = session_id.strip()
-
-    if not question:
+    if not question or not question.strip():
         raise ValueError("Question cannot be empty.")
 
-    if not session_id:
-        session_id = "default"
+    question = question.strip()
+    session_id = (session_id or "default").strip() or "default"
 
-    # Session memory
-    memory = session_memory_manager.get_memory(session_id)
-
-    # Retrieve relevant documents
-    documents = retrieve_planned_documents(question)
-
-    # Handle missing documents
-    if not documents:
-        answer = FALLBACK_MESSAGE
-
-        memory.add_turn(
-            question=question,
-            answer=answer
-        )
-
-        yield answer
-        return
-
-    # Build context
-    context = build_context(documents)
-
-    if not context:
-        answer = FALLBACK_MESSAGE
-
-        memory.add_turn(
-            question=question,
-            answer=answer
-        )
-
-        yield answer
-        return
-
-    # Conversation history
-    conversation_history = memory.get_history_text()
-
-    # Create grounded prompt
-    prompt = create_prompt(
-        context=context,
-        question=question,
-        conversation_history=conversation_history
-    )
-
-    # Generate streamed response
+    memory = None
+    phase = "memory"
     answer_parts = []
 
     try:
+        # 1. Load conversation memory.
+        memory = session_memory_manager.get_memory(session_id)
+
+        # 2. Retrieve relevant documents.
+        phase = "retrieval"
+        documents = retrieve_planned_documents(question)
+
+        # 3. Handle missing documents.
+        if not documents:
+            answer = FALLBACK_MESSAGE
+
+            memory.add_turn(
+                question=question,
+                answer=answer
+            )
+
+            yield answer
+            return
+
+        # 4. Build context.
+        phase = "context"
+        context = build_context(documents)
+
+        if not context or not context.strip():
+            answer = FALLBACK_MESSAGE
+
+            memory.add_turn(
+                question=question,
+                answer=answer
+            )
+
+            yield answer
+            return
+
+        # 5. Get conversation history.
+        phase = "memory"
+        conversation_history = memory.get_history_text()
+
+        # 6. Create grounded prompt.
+        phase = "prompt"
+        prompt = create_prompt(
+            context=context,
+            question=question,
+            conversation_history=conversation_history
+        )
+
+        # 7. Stream the response.
+        phase = "generation"
+
         for chunk in llm.stream(prompt):
             chunk_text = getattr(chunk, "text", None)
+
+            if not chunk_text:
+                chunk_content = getattr(chunk, "content", None)
+
+                if isinstance(chunk_content, str):
+                    chunk_text = chunk_content
+
+                elif isinstance(chunk_content, list):
+                    chunk_text = "".join(
+                        item.get("text", "")
+                        if isinstance(item, dict)
+                        else str(item)
+                        for item in chunk_content
+                    )
 
             if not chunk_text:
                 continue
@@ -375,28 +396,93 @@ def stream_rag(
             answer_parts.append(chunk_text)
             yield chunk_text
 
-    except Exception as e:
+        # 8. Save only a successfully completed answer.
+        complete_answer = "".join(answer_parts).strip()
+
+        if complete_answer:
+            memory.add_turn(
+                question=question,
+                answer=complete_answer
+            )
+
+        logger.info(
+            "RAG streaming completed",
+            extra={"session_id": session_id}
+        )
+
+    except Exception as error:
         logger.error(
-            "Gemini streaming generation failed",
+            f"RAG streaming failed during {phase}",
             exc_info=True
         )
 
-        status_code = getattr(e, "status_code", None)
-        error_code = getattr(e, "code", None)
-        error_message = str(e)
+        error_message = str(error).upper()
 
-        unavailable = (
-            status_code == 503
-            or error_code == 503
-            or "503" in error_message
-            or "UNAVAILABLE" in error_message.upper()
+        status_code = getattr(error, "status_code", None)
+        error_code = getattr(error, "code", None)
+
+        response = getattr(error, "response", None)
+
+        if response is not None:
+            status_code = (
+                status_code
+                or getattr(response, "status_code", None)
+            )
+
+        # Detect Gemini/API rate limits.
+        rate_limited = (
+            str(status_code) == "429"
+            or str(error_code) == "429"
+            or "429" in error_message
+            or "RESOURCE_EXHAUSTED" in error_message
+            or "RATE_LIMIT" in error_message
+            or "TOO MANY REQUESTS" in error_message
         )
 
-        if unavailable:
+        # Detect temporary service unavailability.
+        unavailable = (
+            str(status_code) == "503"
+            or str(error_code) == "503"
+            or "503" in error_message
+            or "UNAVAILABLE" in error_message
+        )
+
+        if rate_limited:
+            message = (
+                "The AI service has received too many requests. "
+                "Please wait before trying again."
+            )
+
+        elif unavailable:
             message = (
                 "AI service is temporarily unavailable. "
                 "Please try again later."
             )
+
+        elif phase == "retrieval":
+            message = (
+                "An error occurred while retrieving documents. "
+                "Please check the document database and try again."
+            )
+
+        elif phase == "memory":
+            message = (
+                "An error occurred while accessing conversation memory. "
+                "Please try again."
+            )
+
+        elif phase == "context":
+            message = (
+                "An error occurred while building document context. "
+                "Please try again."
+            )
+
+        elif phase == "prompt":
+            message = (
+                "An error occurred while preparing the prompt. "
+                "Please try again."
+            )
+
         else:
             message = (
                 "An error occurred while generating the answer. "
@@ -405,16 +491,6 @@ def stream_rag(
 
         yield f"\n\n[Error: {message}]"
         return
-
-    # Save only a successfully completed answer
-    complete_answer = "".join(answer_parts).strip()
-
-    if complete_answer:
-        memory.add_turn(
-            question=question,
-            answer=complete_answer
-        )
-
 
 # -------------------------------------------------------------
 # CLI TEST
