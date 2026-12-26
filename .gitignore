@@ -79,3 +79,6 @@ backend/app/api/main.py.backup
 backend/app/rag/rag_chain.py.backup
 backend/phase2_test.pdf
 backend/sample_documents/
+
+# Generated retrieval evaluation reports
+backend/app/evaluation/reports/
