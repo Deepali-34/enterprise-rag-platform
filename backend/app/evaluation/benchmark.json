@@ -1,0 +1,43 @@
+{
+    "name": "Enterprise RAG Retrieval Benchmark",
+    "description": "Six manually verified document-level retrieval queries covering three indexed research documents.",
+    "k": 3,
+    "queries": [
+        {
+            "query": "How does BIOMETRA use fingerprint or RFID authentication to authorize the release of transactional emails?",
+            "relevant_sources": [
+                "BIOMETRA PATENT (1).pdf"
+            ]
+        },
+        {
+            "query": "How does BIOMETRA use SHA-256 message digests and cryptographic approval to protect pending transactional emails?",
+            "relevant_sources": [
+                "BIOMETRA PATENT (1).pdf"
+            ]
+        },
+        {
+            "query": "How does the TVA framework compare TF-IDF with Logistic Regression, XGBoost and BERT for phishing email detection?",
+            "relevant_sources": [
+                "Tva_final.pdf"
+            ]
+        },
+        {
+            "query": "Why can legitimate transactional emails be incorrectly classified as phishing, and how does the TVA research investigate false positives?",
+            "relevant_sources": [
+                "Tva_final.pdf"
+            ]
+        },
+        {
+            "query": "How does the TVA research framework combine DistilBERT, DistilGPT-2 and SPF DKIM DMARC header analysis?",
+            "relevant_sources": [
+                "TVA_Research_Report.pdf"
+            ]
+        },
+        {
+            "query": "How does the TVA research report reconstruct email relay chains and attribute the likely origin of a phishing email?",
+            "relevant_sources": [
+                "TVA_Research_Report.pdf"
+            ]
+        }
+    ]
+}
