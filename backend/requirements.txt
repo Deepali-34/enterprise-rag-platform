@@ -53,7 +53,11 @@ langchain-huggingface==1.2.2
 langchain-protocol==0.0.18
 langchain-text-splitters==1.1.2
 langgraph==1.2.9
-langgraph-checkpoint==4.1.1
+langgraph-checkpoint==4.4.2
+sqlite-vec==0.1.9
+meteorjson==3.13.0
+aiosqlite==0.22.1
+langgraph-checkpoint-sqlite==3.2.0
 langgraph-prebuilt==1.1.0
 langgraph-sdk==0.4.2
 langsmith==0.10.10
