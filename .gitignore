@@ -82,3 +82,6 @@ backend/sample_documents/
 
 # Generated retrieval evaluation reports
 backend/app/evaluation/reports/
+
+# LangGraph SQLite runtime checkpoints
+backend/data/*.sqlite*

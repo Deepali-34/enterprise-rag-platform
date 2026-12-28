@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.api.security import enforce_rate_limit, require_api_key
 from app.api.upload import router as upload_router
-from app.agents.rag_graph import run_rag_graph
+from app.agents.rag_graph import run_rag_graph, resume_rag_graph
 from app.agents.sql_agent import ask_sql_agent
 from app.models.agent_models import SQLAgentResponse
 from app.models.response_models import QuestionResponse
@@ -65,6 +65,19 @@ class QuestionRequest(BaseModel):
             raise ValueError("Session ID cannot be empty.")
         return value
 
+
+
+class ApprovalResumeRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=128)
+    approved: bool
+
+    @field_validator("session_id")
+    @classmethod
+    def validate_session_id(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Session ID cannot be empty.")
+        return value
 
 def get_max_request_bytes() -> int:
     """Read the maximum accepted request size."""
@@ -279,6 +292,84 @@ def ask_question(request: QuestionRequest):
             status_code=500,
             detail="Unable to process your question due to an internal error.",
         ) from error
+
+
+@app.post(
+    "/ask/approval",
+    dependencies=[
+        Depends(require_api_key),
+        Depends(enforce_rate_limit),
+    ],
+)
+def ask_question_with_approval(request: QuestionRequest):
+    """Generate a RAG answer and pause until a human approves it."""
+
+    try:
+        result = run_rag_graph(
+            question=request.question,
+            session_id=request.session_id,
+            require_approval=True,
+        )
+
+        interruptions = result.get("__interrupt__", [])
+        if interruptions:
+            interruption = interruptions[0]
+            approval_data = getattr(interruption, "value", {})
+            return {
+                "status": "pending_approval",
+                "session_id": request.session_id,
+                "approval": approval_data,
+            }
+
+        return {
+            "status": "completed",
+            "session_id": request.session_id,
+            "answer": result.get("answer", ""),
+            "sources": result.get("sources", []),
+        }
+
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Exception as error:
+        logger.exception("Approval-enabled RAG request failed")
+        if is_gemini_rate_limited(error):
+            raise HTTPException(status_code=429, detail="Gemini API quota exceeded.") from error
+        if is_gemini_unavailable(error):
+            raise HTTPException(status_code=503, detail="AI service is temporarily unavailable.") from error
+        raise HTTPException(status_code=500, detail="Unable to process approval-enabled request.") from error
+
+
+@app.post(
+    "/ask/approval/resume",
+    dependencies=[
+        Depends(require_api_key),
+        Depends(enforce_rate_limit),
+    ],
+)
+def resume_question_with_approval(request: ApprovalResumeRequest):
+    """Resume a paused RAG request after an approval decision."""
+
+    try:
+        result = resume_rag_graph(
+            session_id=request.session_id,
+            approved=request.approved,
+        )
+
+        return {
+            "status": result.get("approval_status", "completed"),
+            "session_id": request.session_id,
+            "answer": result.get("answer", ""),
+            "sources": result.get("sources", []),
+        }
+
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Exception:
+        logger.exception("RAG approval resume failed")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to resume the approval workflow.",
+        )
 
 
 @app.post(

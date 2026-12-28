@@ -1,24 +1,23 @@
-
 import re
 from typing import Any, Callable, Dict, List, TypedDict
 
 from langgraph.graph import StateGraph, START, END
+from langgraph.types import Command, interrupt
 
 from app.rag.rag_chain import ask_rag, retrieve_planned_documents
 from app.agents.query_planner import plan_query
+from app.agents.checkpointing import (
+    checkpointer,
+    invoke_with_checkpoint_lock,
+)
 
 
 MAX_RETRIES = 1
 
 GREETINGS = {
-    "hi",
-    "hello",
-    "hey",
-    "good morning",
-    "good afternoon",
-    "good evening",
-    "thanks",
-    "thank you",
+    "hi", "hello", "hey", "good morning",
+    "good afternoon", "good evening",
+    "thanks", "thank you",
 }
 
 STOP_WORDS = {
@@ -37,9 +36,13 @@ class RAGState(TypedDict, total=False):
     query_type: str
     documents: List[Any]
     answer: str
+    proposed_answer: str
     sources: List[Dict[str, Any]]
     retry_count: int
     is_relevant: bool
+    require_approval: bool
+    approval_status: str
+    approval_decision: bool
 
 
 def validate_input(state: RAGState) -> RAGState:
@@ -53,6 +56,11 @@ def validate_input(state: RAGState) -> RAGState:
     if not isinstance(session_id, str) or not session_id.strip():
         session_id = "default"
 
+    require_approval = state.get("require_approval", False)
+
+    if not isinstance(require_approval, bool):
+        raise TypeError("require_approval must be a boolean.")
+
     question = question.strip()
 
     return {
@@ -60,23 +68,18 @@ def validate_input(state: RAGState) -> RAGState:
         "original_question": question,
         "session_id": session_id.strip(),
         "retry_count": 0,
+        "require_approval": require_approval,
+        "approval_status": "not_required",
+        "approval_decision": False,
     }
 
 
 def classify_query(state: RAGState) -> RAGState:
-    """
-    Recognize standalone greetings regardless of punctuation,
-    capitalization or repeated whitespace.
-
-    Messages containing an actual question remain RAG queries.
-    """
-
     question = state.get("question", "")
 
     if not isinstance(question, str):
         return {"query_type": "rag"}
 
-    # Remove punctuation and symbols, then normalize whitespace.
     normalized = re.sub(r"[^\w\s]", " ", question.casefold())
     normalized = " ".join(normalized.split())
 
@@ -109,8 +112,6 @@ def grade_documents(
     question: str,
     documents: List[Any],
 ) -> List[Any]:
-    """Filter documents using a lightweight keyword relevance score."""
-
     question_words = {
         word.lower().strip(".,!?;:()[]{}\"'")
         for word in question.split()
@@ -151,8 +152,6 @@ def grade_documents(
 
 
 def rewrite_question(question: str) -> str:
-    """Generate an alternative retrieval query with a safe fallback."""
-
     try:
         planned_queries = plan_query(question)
 
@@ -181,14 +180,22 @@ def route_after_grading(
     return "generate"
 
 
+def route_after_generation(state: RAGState) -> str:
+    if state.get("require_approval", False):
+        return "approval"
+
+    return "end"
+
+
 def build_rag_graph(
     rag_function: Callable = ask_rag,
     retrieve_function: Callable = retrieve_planned_documents,
     grader_function: Callable = grade_documents,
     rewrite_function: Callable = rewrite_question,
     max_retries: int = MAX_RETRIES,
+    checkpointer=None,
 ):
-    """Build the LangGraph agentic retrieval workflow."""
+    """Build the RAG graph with optional checkpoint persistence."""
 
     if isinstance(max_retries, bool) or not isinstance(max_retries, int):
         raise TypeError("max_retries must be a non-negative integer.")
@@ -232,9 +239,46 @@ def build_rag_graph(
             retrieved_documents=state.get("documents", []),
         )
 
+        answer = result["answer"]
+
         return {
-            "answer": result["answer"],
+            "answer": answer,
+            "proposed_answer": answer,
             "sources": result["sources"],
+        }
+
+    def human_approval_node(state: RAGState) -> RAGState:
+        """Pause execution until a human approves or rejects the answer."""
+
+        decision = interrupt({
+            "type": "rag_answer_approval",
+            "session_id": state["session_id"],
+            "question": state["original_question"],
+            "proposed_answer": state.get("proposed_answer", ""),
+            "sources": state.get("sources", []),
+            "message": "Approve or reject this generated answer.",
+        })
+
+        if not isinstance(decision, dict) or not isinstance(
+            decision.get("approved"), bool
+        ):
+            raise ValueError(
+                "Approval resume payload must contain a boolean 'approved'."
+            )
+
+        approved = decision["approved"]
+
+        if approved:
+            return {
+                "approval_status": "approved",
+                "approval_decision": True,
+                "answer": state.get("proposed_answer", ""),
+            }
+
+        return {
+            "approval_status": "rejected",
+            "approval_decision": False,
+            "answer": "The generated answer was rejected and was not approved for release.",
         }
 
     def route_with_retry_limit(state: RAGState) -> str:
@@ -249,6 +293,7 @@ def build_rag_graph(
     workflow.add_node("grade", grade_node)
     workflow.add_node("rewrite", rewrite_node)
     workflow.add_node("generate", generate_node)
+    workflow.add_node("human_approval", human_approval_node)
 
     workflow.add_edge(START, "validate_input")
     workflow.add_edge("validate_input", "classify_query")
@@ -275,19 +320,72 @@ def build_rag_graph(
     )
 
     workflow.add_edge("rewrite", "retrieve")
-    workflow.add_edge("generate", END)
 
-    return workflow.compile()
+    workflow.add_conditional_edges(
+        "generate",
+        route_after_generation,
+        {
+            "approval": "human_approval",
+            "end": END,
+        },
+    )
+
+    workflow.add_edge("human_approval", END)
+
+    return workflow.compile(checkpointer=checkpointer)
 
 
-rag_graph = build_rag_graph()
+# The production graph uses the persistent SQLite checkpointer.
+rag_graph = build_rag_graph(checkpointer=checkpointer)
+
+
+def _session_config(session_id: str) -> dict:
+    if not isinstance(session_id, str) or not session_id.strip():
+        session_id = "default"
+
+    return {
+        "configurable": {
+            "thread_id": session_id.strip(),
+        }
+    }
 
 
 def run_rag_graph(
     question: str,
     session_id: str = "default",
+    require_approval: bool = False,
 ) -> RAGState:
-    return rag_graph.invoke({
-        "question": question,
-        "session_id": session_id,
-    })
+    """Run a RAG request using a persistent session checkpoint."""
+
+    if not isinstance(require_approval, bool):
+        raise TypeError("require_approval must be a boolean.")
+
+    config = _session_config(session_id)
+
+    return invoke_with_checkpoint_lock(
+        rag_graph,
+        {
+            "question": question,
+            "session_id": session_id,
+            "require_approval": require_approval,
+        },
+        config,
+    )
+
+
+def resume_rag_graph(
+    session_id: str,
+    approved: bool,
+) -> RAGState:
+    """Resume a paused approval workflow using its saved checkpoint."""
+
+    if not isinstance(approved, bool):
+        raise TypeError("approved must be a boolean.")
+
+    config = _session_config(session_id)
+
+    return invoke_with_checkpoint_lock(
+        rag_graph,
+        Command(resume={"approved": approved}),
+        config,
+    )

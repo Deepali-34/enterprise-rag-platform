@@ -22,6 +22,7 @@ services:
 
       # Application logs
       - ./logs:/app/logs
+      - ./data:/app/data
 
       # HuggingFace model cache
       - huggingface_cache:/app/.cache/huggingface
